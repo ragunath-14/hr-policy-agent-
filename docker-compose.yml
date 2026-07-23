@@ -1,0 +1,47 @@
+version: '3.9'
+
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hr_user
+      POSTGRES_PASSWORD: hr_password
+      POSTGRES_DB: hr_policy_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./policies:/app/policies
+      - ./chroma_db:/app/chroma_db
+      - ./data:/app/data
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: postgresql://hr_user:hr_password@db:5432/hr_policy_db
+    depends_on:
+      - db
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # so backend can reach Ollama on host
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -1,0 +1,165 @@
+====================================================================
+HR POLICY CHATBOT — PROJECT STATUS UPDATE
+Report date: 2026-07-16
+====================================================================
+
+1. OVERVIEW
+--------------------------------------------------------------------
+A standalone, browser-based HR Policy assistant. Employees log in,
+ask HR policy questions in natural language, and get answers with
+source citations, generated via a local RAG (Retrieval-Augmented
+Generation) pipeline. Beyond the original Q&A chatbot scope, the
+app has grown into a lightweight internal workspace with team group
+chats, 1:1 direct messaging, and an HR ticket escalation system.
+
+Stack:
+  Frontend : React 18 + Vite, react-router, react-markdown
+  Backend  : FastAPI (Python), async SQLAlchemy
+  Database : SQLite (dev) / PostgreSQL (prod, via docker-compose)
+  Vector DB: ChromaDB (cosine similarity) + Sentence-Transformers
+             (all-MiniLM-L6-v2) for embeddings
+  LLM      : Ollama (local, llama3.1:8b default) as primary answer
+             engine; Groq (llama-3.3-70b-versatile) used as a tiny
+             query-rewriter/interpreter, not a fallback answerer
+  Auth     : JWT (python-jose) + bcrypt password hashing
+  Deploy   : Dockerfile per service + docker-compose (Postgres +
+             backend + frontend)
+
+Note: the README.md in the repo root is outdated — it describes an
+earlier "no-login" version. Auth, groups, DMs and tickets have since
+been built on top and are not documented there.
+
+2. CURRENT FUNCTIONALITY (what's actually working)
+--------------------------------------------------------------------
+
+A. Authentication & Roles
+   - Login + self-signup (POST /api/auth/signup). New signups are
+     created inactive (is_active=0) and require a super_admin to
+     activate them.
+   - Three roles: employee, admin, super_admin. super_admin cannot
+     be self-assigned at signup.
+   - JWT bearer tokens; super_admin can create/edit/delete users and
+     activate/reject pending signups directly.
+   - Two seed accounts are auto-created on first run:
+       superadmin / superadmin123
+       admin      / admin123
+     (default passwords — flagged under Risks below)
+
+B. RAG Chat Pipeline (core feature)
+   - Flow: user question -> Groq micro-rewrite (~50 tokens, converts
+     slang/Hinglish/Tanglish/casual phrasing into formal HR English)
+     -> ChromaDB similarity search (k=25, cosine, score >= 0.30)
+     -> group/department/category scoping filter -> top ~8 chunks
+     assembled into a scored, labeled prompt -> local Ollama
+     generates the final answer.
+   - System prompt enforces: role-specificity (don't answer for
+     "employees" when asked about "interns", etc.), format matched
+     to question type (fact vs. procedure vs. comparison), and
+     strict grounding in retrieved context only (no invented
+     policy).
+   - Sentinel tags ([UNKNOWN] / [IRRELEVANT] / [UNCLEAR]) from the
+     model trigger a friendly fallback message and an offer to raise
+     a support ticket.
+   - If Ollama is down, the chat returns a clear "AI engine
+     unavailable" message and offers a ticket — no cloud LLM
+     silently answers on the backend's behalf.
+   - Conversation history (last ~6 messages) is included in the
+     prompt for follow-up questions. Chat messages themselves are
+     NOT persisted server-side (session/in-memory only).
+   - Answers include source citations (document name, page, and
+     relevance score) truncated to a 200-char preview.
+
+C. Document Ingestion (Admin)
+   - Drag-and-drop upload (PDF / DOCX / DOC / TXT, 25MB cap).
+   - Async background ingestion job with live progress polling
+     (splitting -> embedding -> saving), so large PDFs don't block
+     the request.
+   - Auto-categorization via LLM when category="Auto" (Leave,
+     Payroll, IT, Onboarding, General).
+   - Chunking: 800 chars/chunk, 150 char overlap, recursive
+     character splitter.
+   - Documents can optionally be scoped to a specific group (team-
+     private policies) instead of globally visible.
+   - 11 policy PDFs currently indexed in the local ChromaDB store.
+
+D. Group Chat
+   - Any authenticated user can create a group (tied to a team
+     name) and is auto-joined as a member.
+   - Admins invite specific users; invitees accept/decline.
+   - Inside a group, users can post plain messages OR ask the
+     chatbot directly ("is_bot_query" flag) — the bot's answer is
+     posted back into the group as a message from "HR Assistant".
+   - Group-scoped documents: an admin/creator can upload policies
+     visible only within that group, and the RAG pipeline filters
+     retrieval accordingly (super_admin sees everything).
+   - Caveat: group chat messages are stored in an in-memory dict on
+     the backend, NOT the database — they're lost on server restart.
+     (Everything else — users, documents, tickets, DMs — is
+     persisted in SQL.)
+
+E. Direct Messages (1:1)
+   - Any user can open a DM thread with another user and exchange
+     messages, fully persisted (DirectConversation /
+     DirectMessage tables).
+
+F. HR Ticket Escalation
+   - When the bot can't answer (no matching policy, irrelevant, or
+     unclear question), it offers to raise a ticket and returns a
+     ticket token.
+   - Employees can check ticket status later by typing "#<token>"
+     in chat, or via the "My Tickets" page.
+   - Admins see all tickets, respond with Yes/No/free-text, and
+     — if the ticket originated from a group chat — the answer is
+     auto-posted back into that group. Only the group's creator (or
+     a super_admin) can answer tickets tied to their group.
+
+G. Admin Panel
+   - Document list/upload/delete, ticket queue + reply, user
+     management (create/edit/activate/reject/delete — super_admin
+     only), group management, and viewing group messages/documents.
+
+H. Security / Hardening already in place
+   - Rate limiting (in-memory, per-IP): 10 login attempts/min, 30
+     chat requests/min.
+   - Global exception handler returns generic 500s (no stack traces
+     leaked to clients).
+   - Security headers (X-Content-Type-Options, X-Frame-Options,
+     X-XSS-Protection) on every response.
+   - CORS restricted to an explicit allow-list via env var.
+   - Passwords hashed with bcrypt; JWT-based auth throughout.
+
+3. WHAT'S NOT YET DONE / KNOWN GAPS
+--------------------------------------------------------------------
+   - README is stale relative to the actual feature set — needs a
+     rewrite to reflect auth/groups/DMs/tickets.
+   - Group chat history is in-memory only (lost on restart) — a
+     deliberate tradeoff so far, but worth flagging as a decision
+     point: persist it, or keep it ephemeral by design.
+   - Default seed credentials (admin123 / superadmin123) must be
+     rotated before any real deployment.
+   - Rate limiting is in-process memory — won't work correctly
+     across multiple backend replicas; fine for single-instance
+     deployment only.
+   - Automated test coverage is limited to one file
+     (tests/test_apis.py, ~825 lines) — no CI pipeline observed in
+     the repo.
+   - Docker Compose is set up (Postgres + backend + frontend) but
+     Ollama itself runs on the host, not containerized — the
+     compose file reaches it via host.docker.internal.
+
+4. SUGGESTED TALKING POINTS FOR THE TL UPDATE
+--------------------------------------------------------------------
+   - Core RAG chatbot is functional end-to-end: upload -> index ->
+     ask -> cited answer -> ticket fallback when it can't answer.
+   - App scope expanded beyond the original spec to include a full
+     auth/role system, team group chats with bot integration, DMs,
+     and an HR ticket workflow — effectively a small internal
+     workspace, not just a Q&A widget.
+   - 11 policy documents are currently loaded and searchable.
+   - Main open decision: whether group chat history should be
+     persisted (currently ephemeral by design) and rotating default
+     admin credentials before go-live.
+
+====================================================================
+End of report.
+====================================================================
